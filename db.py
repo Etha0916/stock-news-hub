@@ -225,20 +225,38 @@ def stats() -> dict:
 # ---------------------------------------------------------------------------
 # Watchlist (dynamic ticker registry)
 # ---------------------------------------------------------------------------
-def register_watchlist_ticker(conn, symbol: str) -> bool:
+def register_watchlist_ticker(conn, symbol: str, display_name: str | None = None) -> bool:
     """Register a ticker. Returns True if newly inserted, False if it
-    already existed."""
+    already existed.
+
+    `display_name` (Taiwan codes: the company name, e.g. 台泥) is what
+    ingest needs to build the news query. It needs migration 008; US
+    symbols don't pass it, so their path works without that migration."""
     with conn.cursor() as cur:
+        if display_name is None:
+            cur.execute(
+                """
+                INSERT INTO watchlist_tickers (symbol)
+                VALUES (%s)
+                ON CONFLICT (symbol) DO NOTHING
+                RETURNING symbol
+                """,
+                (symbol.upper(),),
+            )
+            return cur.fetchone() is not None
+        # xmax = 0 only on a freshly inserted row, so this still reports
+        # "newly registered" while refreshing the name on re-registration.
         cur.execute(
             """
-            INSERT INTO watchlist_tickers (symbol)
-            VALUES (%s)
-            ON CONFLICT (symbol) DO NOTHING
-            RETURNING symbol
+            INSERT INTO watchlist_tickers (symbol, display_name)
+            VALUES (%s, %s)
+            ON CONFLICT (symbol) DO UPDATE SET display_name = EXCLUDED.display_name
+            RETURNING (xmax = 0) AS inserted
             """,
-            (symbol.upper(),),
+            (symbol.upper(), display_name),
         )
-        return cur.fetchone() is not None
+        row = cur.fetchone()
+        return bool(row and row["inserted"])
 
 
 def load_watchlist_symbols(conn) -> list[str]:
@@ -246,6 +264,13 @@ def load_watchlist_symbols(conn) -> list[str]:
     with conn.cursor() as cur:
         cur.execute("SELECT symbol FROM watchlist_tickers ORDER BY symbol")
         return [row["symbol"] for row in cur.fetchall()]
+
+
+def load_watchlist_entries(conn) -> list[dict]:
+    """Registered tickers with their display name (migration 008)."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT symbol, display_name FROM watchlist_tickers ORDER BY symbol")
+        return cur.fetchall()
 
 
 def touch_watchlist_ticker(conn, symbol: str, articles_added: int = 0) -> None:

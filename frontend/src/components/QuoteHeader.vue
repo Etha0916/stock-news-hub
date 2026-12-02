@@ -13,15 +13,29 @@ const ui = useUiStore();
 
 const isUp = computed(() => (props.quote?.change ?? 0) >= 0);
 
+// Taiwan quotes use the local convention: red = up, green = down.
+const isTw = computed(() => props.quote?.currency === "TWD");
+const upClass = computed(() => (isTw.value ? "text-rose-400" : "text-emerald-400"));
+const downClass = computed(() => (isTw.value ? "text-emerald-400" : "text-rose-400"));
+
 const fmt = (n: number | null | undefined, digits = 2) =>
   n == null ? "—" : n.toFixed(digits);
 
 const tsLocal = computed(() => {
-  if (!props.quote?.ts) return "";
+  const q = props.quote;
+  if (!q) return "";
+  // Taiwan: end-of-day bar → say so, with the trading date
+  if (q.session === "eod" && q.as_of) {
+    return ui.lang === "zh" ? `收盤價 · ${q.as_of}` : `Close · ${q.as_of}`;
+  }
+  if (q.session === "delayed" && q.as_of) {
+    return ui.lang === "zh" ? `延遲報價 · ${q.as_of}` : `Delayed · ${q.as_of}`;
+  }
+  if (!q.ts) return "";
   try {
-    return new Date(props.quote.ts).toLocaleString();
+    return new Date(q.ts).toLocaleString();
   } catch {
-    return props.quote.ts;
+    return q.ts;
   }
 });
 </script>
@@ -41,11 +55,12 @@ const tsLocal = computed(() => {
           {{ fmt(quote.price) }}
         </span>
         <span
+          v-if="quote.change != null"
           class="text-base font-medium"
-          :class="isUp ? 'text-emerald-400' : 'text-rose-400'"
+          :class="isUp ? upClass : downClass"
         >
-          {{ isUp ? "▲" : "▼" }} {{ fmt(Math.abs(quote.change ?? 0)) }}
-          ({{ fmt(quote.change_pct ?? 0) }}%)
+          {{ isUp ? "▲" : "▼" }} {{ fmt(Math.abs(quote.change)) }}
+          ({{ fmt(quote.change_pct) }}%)
         </span>
         <span class="text-xs text-ink-faint ml-auto">
           {{ tsLocal }}
@@ -62,11 +77,11 @@ const tsLocal = computed(() => {
         </div>
         <div>
           <div class="text-ink-faint">{{ ui.lang === "zh" ? "高" : "High" }}</div>
-          <div class="text-emerald-400 font-medium">{{ fmt(quote.high) }}</div>
+          <div class="font-medium" :class="upClass">{{ fmt(quote.high) }}</div>
         </div>
         <div>
           <div class="text-ink-faint">{{ ui.lang === "zh" ? "低" : "Low" }}</div>
-          <div class="text-rose-400 font-medium">{{ fmt(quote.low) }}</div>
+          <div class="font-medium" :class="downClass">{{ fmt(quote.low) }}</div>
         </div>
       </div>
     </div>

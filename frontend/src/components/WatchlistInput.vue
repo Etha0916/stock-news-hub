@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from "vue";
-import { useWatchlistStore } from "@/stores/watchlist";
+import { useWatchlistStore, normalizeSymbol } from "@/stores/watchlist";
 import { useUiStore } from "@/stores/ui";
 
 const watchlist = useWatchlistStore();
@@ -12,24 +12,27 @@ const busy = ref(false);
 const message = ref<{ kind: "ok" | "err"; text: string } | null>(null);
 
 async function submit() {
-  const sym = input.value.trim().toUpperCase();
+  const sym = normalizeSymbol(input.value);
   if (!sym) return;
   busy.value = true;
   message.value = null;
   const res = await watchlist.add(sym);
   busy.value = false;
   if (res.ok) {
+    const label = res.display_name ? `${sym} ${res.display_name}` : sym;
     message.value = {
       kind: "ok",
       text: ui.lang === "zh"
-        ? `已新增 ${sym}(抓到 ${res.fresh_articles ?? 0} 篇新聞)`
-        : `Added ${sym} (${res.fresh_articles ?? 0} articles fetched)`,
+        ? `已新增 ${label}(抓到 ${res.fresh_articles ?? 0} 篇新聞，情緒分數下一輪更新補上，約 10-20 分鐘)`
+        : `Added ${label} (${res.fresh_articles ?? 0} articles; sentiment scores arrive with the next update, ~10-20 min)`,
     };
     input.value = "";
-    setTimeout(() => { message.value = null; open.value = false; }, 1800);
+    setTimeout(() => { message.value = null; open.value = false; }, 3000);
   } else {
     const errMap: Record<string, string> = {
-      invalid_symbol: ui.lang === "zh" ? "格式錯誤(1-6 個英文字母)" : "Invalid format",
+      invalid_symbol: ui.lang === "zh"
+        ? "格式錯誤(美股 1-6 個英文字母，台股 4-6 位數字)"
+        : "Invalid format (US: 1-6 letters, Taiwan: 4-6 digits)",
       already_added:  ui.lang === "zh" ? "已在你的關注清單" : "Already in watchlist",
       ticker_not_found: ui.lang === "zh" ? "找不到此代號" : "Ticker not found",
       validation_failed: ui.lang === "zh" ? "驗證失敗,稍後再試" : "Validation failed",
@@ -70,9 +73,9 @@ function toggle() {
           id="watchlist-input"
           v-model="input"
           type="text"
-          maxlength="6"
-          class="flex-1 px-2 py-1 rounded bg-surface-0 border border-surface-border text-sm uppercase focus:border-brand outline-none"
-          :placeholder="ui.lang === 'zh' ? '例如 BABA' : 'e.g. BABA'"
+          maxlength="9"
+          class="flex-1 min-w-0 px-2 py-1 rounded bg-surface-0 border border-surface-border text-sm uppercase focus:border-brand outline-none"
+          :placeholder="ui.lang === 'zh' ? '例如 BABA 或 1101' : 'e.g. BABA or 1101'"
           :disabled="busy"
           @keyup.enter="submit"
           @keyup.escape="open = false"

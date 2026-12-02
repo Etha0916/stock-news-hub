@@ -1,0 +1,45 @@
+name: Revenue history backfill (TW)
+
+# One-off (re-runnable): load ~3 years of monthly revenue per TWSE-listed
+# company from FinMind, so trends, streaks and 12-month highs work from day
+# one. Run "Monthly revenue (TW)" at least once first: it fills the company
+# list this job walks. Never overwrites existing rows; companies that already
+# have the requested history are skipped, so a re-run resumes.
+on:
+  workflow_dispatch:
+    inputs:
+      codes:
+        description: "Comma-separated stock codes (blank = every company in monthly_revenue)"
+        required: false
+        default: ""
+      months:
+        description: "Months of history per company"
+        required: false
+        default: "36"
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    # ~1,050 companies: about 2 h with a FinMind token, about 3.5 h without
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Backfill from FinMind
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          # Optional. A free FinMind account token doubles the hourly quota.
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+          # Inputs go through env, never straight into the script (no injection)
+          CODES: ${{ inputs.codes }}
+          MONTHS: ${{ inputs.months }}
+          PYTHONUNBUFFERED: "1"
+        run: python -u revenue.py --backfill --codes "$CODES" --months "$MONTHS"

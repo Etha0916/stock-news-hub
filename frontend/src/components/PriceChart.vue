@@ -24,7 +24,17 @@ const props = defineProps<{
   candles: Candle[];
   loading?: boolean;
   error?: string | null;
+  /** Taiwan convention: red candles up, green down. */
+  twColors?: boolean;
 }>();
+
+const GREEN = "#10b981";
+const RED = "#f43f5e";
+function candleColors(tw: boolean) {
+  const up = tw ? RED : GREEN;
+  const down = tw ? GREEN : RED;
+  return { upColor: up, downColor: down, wickUpColor: up, wickDownColor: down };
+}
 
 const container = ref<HTMLDivElement | null>(null);
 let chart: IChartApi | null = null;
@@ -72,11 +82,8 @@ async function build() {
     },
   });
   series = chart.addCandlestickSeries({
-    upColor: "#10b981",
-    downColor: "#f43f5e",
+    ...candleColors(!!props.twColors),
     borderVisible: false,
-    wickUpColor: "#10b981",
-    wickDownColor: "#f43f5e",
   });
   if (props.candles.length) {
     series.setData(toLwc(props.candles));
@@ -104,6 +111,11 @@ watch(
       chart?.timeScale().fitContent();
     }
   }
+);
+
+watch(
+  () => props.twColors,
+  (tw) => series?.applyOptions(candleColors(!!tw))
 );
 
 onBeforeUnmount(() => {

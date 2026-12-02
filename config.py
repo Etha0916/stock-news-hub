@@ -9,8 +9,77 @@ import urllib.parse
 # ---------------------------------------------------------------------------
 THEME_GROUPS = {
     "mag7": {"label_en": "Magnificent 7",   "label_zh": "美股七雄"},
+    "tw_tech": {"label_en": "Taiwan Tech Leaders", "label_zh": "台股科技龍頭"},
     # "eln" removed — users now build their own ELN-like grouping via the
     # custom-category feature in the frontend sidebar.
+}
+
+
+# ---------------------------------------------------------------------------
+# Taiwan-listed companies — per-company sentiment, keyed by TWSE stock code.
+#
+# The theme key IS the stock code, so articles get labels like "2330" and the
+# Praesentire API can join news sentiment with monthly revenue on stock_id.
+# Single source of truth: THEMES entries + per-company news queries below are
+# generated from this table, and relabel_tw_companies.py reuses it.
+#
+# Keyword notes:
+#   - Any single `high` keyword labels the article (W_HIGH 3.0 >= THRESHOLD 1.5).
+#   - `med` keywords alone never label (1.0 < 1.5); they only add confidence.
+#   - `q_en` is the English Google News query. It must stay ASCII: the API's
+#     _classify_lang() decides EN vs ZH from CJK characters in the source name.
+# ---------------------------------------------------------------------------
+TW_COMPANIES = {
+    "2330": {"zh": "台積電", "en": "TSMC", "q_en": "TSMC",
+             "high": ["台積電", "TSMC", "Taiwan Semiconductor"],
+             "med":  ["魏哲家", "C.C. Wei"]},
+    "2454": {"zh": "聯發科", "en": "MediaTek", "q_en": "MediaTek",
+             "high": ["聯發科", "MediaTek"],
+             "med":  ["天璣", "Dimensity", "蔡力行"]},
+    "2317": {"zh": "鴻海", "en": "Hon Hai (Foxconn)", "q_en": 'Foxconn OR "Hon Hai"',
+             "high": ["鴻海", "Hon Hai", "Foxconn", "富士康"],
+             "med":  ["劉揚偉", "Young Liu"]},
+    "2308": {"zh": "台達電", "en": "Delta Electronics", "q_en": '"Delta Electronics"',
+             "high": ["台達電", "Delta Electronics"],
+             "med":  []},
+    "2382": {"zh": "廣達", "en": "Quanta Computer", "q_en": '"Quanta Computer"',
+             "high": ["廣達", "Quanta Computer"],
+             "med":  ["林百里", "Barry Lam"]},
+    "3231": {"zh": "緯創", "en": "Wistron", "q_en": "Wistron",
+             "high": ["緯創", "Wistron"],
+             "med":  [],
+             # Wistron NeWeb (啟碁, 6285) is a separate listed company
+             "neg":  [("Wistron NeWeb", 3.0)]},
+    "4938": {"zh": "和碩", "en": "Pegatron", "q_en": "Pegatron",
+             "high": ["和碩", "Pegatron"],
+             "med":  ["童子賢"]},
+    "2357": {"zh": "華碩", "en": "ASUS", "q_en": "ASUS",
+             "high": ["華碩", "ASUS", "ASUSTeK"],
+             "med":  ["施崇棠"]},
+    "2353": {"zh": "宏碁", "en": "Acer", "q_en": "Acer",
+             "high": ["宏碁", "Acer"],
+             "med":  ["陳俊聖"]},
+    "3711": {"zh": "日月光投控", "en": "ASE Technology", "q_en": '"ASE Technology"',
+             "q_zh": "日月光",   # press says 日月光, rarely the full 日月光投控
+             "high": ["日月光", "ASE Technology", "ASE Group"],
+             "med":  []},
+    "2379": {"zh": "瑞昱", "en": "Realtek", "q_en": "Realtek",
+             "high": ["瑞昱", "Realtek"],
+             "med":  []},
+    "3008": {"zh": "大立光", "en": "Largan", "q_en": "Largan",
+             "high": ["大立光", "Largan"],
+             "med":  ["林恩平"]},
+    "2324": {"zh": "仁寶", "en": "Compal", "q_en": "Compal",
+             "high": ["仁寶", "Compal"],
+             "med":  []},
+    "2356": {"zh": "英業達", "en": "Inventec", "q_en": "Inventec",
+             "high": ["英業達", "Inventec"],
+             "med":  []},
+    "2303": {"zh": "聯電", "en": "UMC", "q_en": '"United Microelectronics" OR UMC',
+             "high": ["聯電", "United Microelectronics", "UMC"],
+             "med":  [],
+             # "關聯電商" etc. contain the substring 聯電
+             "neg":  [("關聯電", 3.0)]},
 }
 
 
@@ -144,6 +213,17 @@ THEMES = {
     },
 }
 
+# Per-company Taiwan themes, generated from TW_COMPANIES (keys = stock codes).
+for _code, _c in TW_COMPANIES.items():
+    THEMES[_code] = {
+        "groups":        ["tw_tech"],
+        "label_en":      f"{_c['en']} {_code}",
+        "label_zh":      f"{_c['zh']} {_code}",
+        "keywords_high": _c["high"],
+        "keywords_med":  _c.get("med", []),
+        "keywords_neg":  _c.get("neg", []),
+    }
+
 
 # ---------------------------------------------------------------------------
 # RSS source builders
@@ -157,6 +237,23 @@ def google_news_rss(query: str, lang: str = "en") -> str:
 
 def yahoo_finance_ticker_rss(ticker: str) -> str:
     return f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={ticker}&region=US&lang=en-US"
+
+
+def tw_watchlist_source(code: str, name: str) -> dict:
+    """Google News (zh) feed for a Taiwan stock a user added to the watchlist.
+
+    The stock code is required in the query: Taiwan news writes "台泥(1101)",
+    and the code keeps short, generic names (統一, 南亞) from matching
+    unrelated stories. Articles get the explicit label `code` (no keyword
+    config needed). The name contains CJK ("台股 ..."), so the API counts
+    this source as Chinese. Used by the API (inline fetch on register) and
+    by ingest.build_dynamic_sources() on every cron run.
+    """
+    return {
+        "name":  f"GoogleZH:台股 {name}({code})",
+        "url":   google_news_rss(f'"{name}" {code} when:2d', "zh"),
+        "label": code,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -197,3 +294,19 @@ ZH_QUERIES = [
 ]
 for q in ZH_QUERIES:
     RSS_SOURCES.append({"name": f"GoogleZH:{q[:40]}", "url": google_news_rss(q, "zh")})
+
+# Per-company Google News queries for the Taiwan tech leaders.
+# `when:2d` keeps each feed to recent items, so adding these sources doesn't
+# dump months of backlog into one ingest run (every new URL = a Claude call).
+# Source names matter: the API's _classify_lang() calls a source Chinese only
+# if its NAME contains CJK characters, so ZH names embed the company's Chinese
+# name and EN names stay ASCII.
+for _code, _c in TW_COMPANIES.items():
+    RSS_SOURCES.append({
+        "name": f"GoogleZH:{_c['zh']}({_code})",
+        "url":  google_news_rss(f"{_c.get('q_zh', _c['zh'])} when:2d", "zh"),
+    })
+    RSS_SOURCES.append({
+        "name": f"GoogleEN:{_c['en']} ({_code})",
+        "url":  google_news_rss(f"{_c['q_en']} when:2d", "en"),
+    })

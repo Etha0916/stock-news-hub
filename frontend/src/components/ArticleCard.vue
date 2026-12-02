@@ -5,6 +5,7 @@ import type { Article, Theme } from "@/types";
 import { useUiStore } from "@/stores/ui";
 import { useNewsStore } from "@/stores/news";
 import { usePrefsStore } from "@/stores/prefs";
+import { useWatchlistStore } from "@/stores/watchlist";
 import { safeUrl } from "@/composables/safeUrl";
 import BookmarkButton from "./BookmarkButton.vue";
 
@@ -13,14 +14,17 @@ const props = defineProps<{ article: Article }>();
 const ui = useUiStore();
 const news = useNewsStore();
 const prefs = usePrefsStore();
+const watchlist = useWatchlistStore();
 
 // A label key is a "ticker" iff:
-//   (a) it's in news.themes AND belongs to a stock-listing group (mag7/eln), OR
-//   (b) it's a 1-6 lowercase-letter label not registered in themes
-//       (= a custom watchlist ticker auto-tagged from per-ticker RSS).
+//   (a) it's in news.themes AND belongs to a stock-listing group
+//       (mag7 / eln / tw_tech), OR
+//   (b) it's a label not registered in themes that looks like a symbol:
+//       1-6 lowercase letters (custom US ticker from per-ticker RSS) or
+//       4-6 digits (custom Taiwan stock code from the watchlist).
 // Either way, badge becomes a clickable RouterLink to /ticker/:symbol.
-const TICKER_GROUPS = new Set(["mag7", "eln"]);
-const CUSTOM_TICKER_RE = /^[a-z]{1,6}$/;
+const TICKER_GROUPS = new Set(["mag7", "eln", "tw_tech"]);
+const CUSTOM_TICKER_RE = /^([a-z]{1,6}|\d{4,6})$/;
 function isTicker(themeKey: string): boolean {
   const t = news.themes[themeKey];
   if (t && t.groups) return t.groups.some((g) => TICKER_GROUPS.has(g));
@@ -30,7 +34,9 @@ function isTicker(themeKey: string): boolean {
 
 function labelText(L: string): string {
   const t = news.themes[L];
-  return t ? tr(t) : L.toUpperCase();
+  if (t) return tr(t);
+  const name = watchlist.displayName(L);   // Taiwan codes: 台泥 1101
+  return name ? `${name} ${L}` : L.toUpperCase();
 }
 
 const tr = (t: Theme) => (ui.lang === "zh" ? t.label_zh : t.label_en);

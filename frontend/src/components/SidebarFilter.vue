@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
+import { RouterLink } from "vue-router";
 import { useUiStore } from "@/stores/ui";
 import { useNewsStore } from "@/stores/news";
 import { useWatchlistStore } from "@/stores/watchlist";
@@ -54,10 +55,11 @@ const watchedItems = computed(() =>
   watchlist.symbols.map((sym) => {
     const themeKey = sym.toLowerCase();
     const t = news.themes[themeKey];
+    const name = watchlist.displayName(sym);   // Taiwan codes: 1101 → 台泥
     return {
       key: themeKey,
       symbol: sym,
-      label: t ? tr(t) : sym,
+      label: t ? tr(t) : name ? `${name} ${sym}` : sym,
       isCustom: !t,
     };
   })
@@ -166,8 +168,8 @@ function closeModal() {
           class="text-[11px] text-ink-faint px-1 py-1.5 leading-relaxed"
         >
           {{ ui.lang === "zh"
-            ? "點擊預設分類旁的 ☆ 加入,或下方新增任意美股代號。"
-            : "Star preset tickers below, or add any US ticker." }}
+            ? "點擊預設分類旁的 ☆ 加入,或下方新增任意美股代號或台股代號。"
+            : "Star preset tickers below, or add any US ticker or Taiwan stock code." }}
         </div>
         <label
           v-for="w in watchedItems"
@@ -185,7 +187,13 @@ function closeModal() {
             v-if="w.isCustom"
             class="text-[10px] px-1 rounded bg-surface-2 text-ink-faint"
           >自訂</span>
-          <span class="ml-auto">
+          <span class="ml-auto flex items-center gap-1">
+            <RouterLink
+              :to="{ name: 'ticker', params: { symbol: w.symbol } }"
+              class="text-[11px] px-1 rounded text-ink-faint hover:text-brand-subtle hover:bg-surface-border"
+              :title="ui.lang === 'zh' ? '開啟研究頁' : 'Open research page'"
+              @click.stop
+            >{{ ui.lang === "zh" ? "研究" : "Info" }}</RouterLink>
             <StarButton :symbol="w.symbol" />
           </span>
         </label>

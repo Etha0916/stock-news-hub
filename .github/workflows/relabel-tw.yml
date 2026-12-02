@@ -1,0 +1,44 @@
+name: Relabel TW companies (one-time)
+
+# Manual only. Re-runs the keyword classifier over existing articles and
+# appends Taiwan stock-code labels (2330, 2454, ...). No Claude API calls.
+# Run once with dry_run=true to preview counts, then again with false.
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Look back this many days"
+        default: "180"
+        required: true
+      dry_run:
+        description: "Preview only (true/false)"
+        default: "true"
+        required: true
+
+jobs:
+  relabel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Relabel
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          PYTHONUNBUFFERED: "1"
+          DAYS: ${{ inputs.days }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            python -u relabel_tw_companies.py --days "$DAYS" --dry-run
+          else
+            python -u relabel_tw_companies.py --days "$DAYS"
+          fi

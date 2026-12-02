@@ -11,6 +11,7 @@ Pipeline:
        b. Compute SimHash → reject if Hamming ≤ 6 to anything in pool
        c. Compute MinHash → reject if LSH+Jaccard ≥ 0.6 to anything in pool
        d. Insert; add new signatures to both pools so within-run dups also catch
+    6. Second-chance sentiment for recently stored articles that have none
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import feedparser
 
-from config import RSS_SOURCES, yahoo_finance_ticker_rss
+from config import RSS_SOURCES, TW_COMPANIES, yahoo_finance_ticker_rss, tw_watchlist_source
 from classify import classify
 from db import (
     get_conn,
@@ -33,7 +34,9 @@ from db import (
     load_recent_simhashes,
     load_recent_minhashes,
     load_watchlist_symbols,
+    load_watchlist_entries,
 )
+from research import is_tw_code
 from dedupe import (
     simhash,
     to_signed_bigint,
@@ -58,6 +61,15 @@ MAX_SENTIMENT_WORKERS = 4
 # with NULL sentiment. The GitHub Action's timeout-minutes:15 gives a 5-min
 # buffer for dedupe + insert phases after sentiment finishes.
 SENTIMENT_BUDGET_S = 600
+
+# Second-chance scoring for articles stored without sentiment: the API's
+# inline watchlist fetch (Vercel has no Anthropic key) and transient scoring
+# failures. Bounded per run and by age so a stubborn article can't become a
+# cost leak: at most RESCORE_LIMIT articles per run, only ones stored in the
+# last RESCORE_WINDOW_H hours.
+RESCORE_LIMIT = 25
+RESCORE_WINDOW_H = 24
+RESCORE_BUDGET_S = 90
 
 
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -104,7 +116,8 @@ def _ticker_from_source_name(source_name: str) -> str | None:
 
 def fetch_one(source: dict) -> list[dict]:
     feed = feedparser.parse(source["url"])
-    auto_label = _ticker_from_source_name(source["name"])
+    # Explicit label (Taiwan watchlist feeds) wins; else parse 'Yahoo:SYM'.
+    auto_label = source.get("label") or _ticker_from_source_name(source["name"])
     out = []
     for entry in feed.entries:
         link = entry.get("link", "")
@@ -139,12 +152,29 @@ def fetch_one(source: dict) -> list[dict]:
 
 
 def build_dynamic_sources(conn) -> list[dict]:
-    """Pull watchlist tickers from DB and emit Yahoo Finance RSS source entries."""
-    syms = load_watchlist_symbols(conn)
-    return [
-        {"name": f"Yahoo:{sym}", "url": yahoo_finance_ticker_rss(sym)}
-        for sym in syms
-    ]
+    """Watchlist registry -> RSS sources.
+
+    US symbols get the Yahoo Finance per-ticker feed (labelled from the source
+    name). Taiwan codes get a Google News (zh) query with an explicit label;
+    codes in TW_COMPANIES are skipped because their feeds are already static.
+    """
+    try:
+        with conn.transaction():   # savepoint: a missing column can't poison conn
+            entries = load_watchlist_entries(conn)
+    except Exception as e:
+        log(f"[ingest] watchlist names unavailable (run migration 008?): {e}")
+        entries = [{"symbol": s, "display_name": None} for s in load_watchlist_symbols(conn)]
+
+    out = []
+    for e in entries:
+        sym = e["symbol"]
+        if is_tw_code(sym):
+            if sym in TW_COMPANIES or not e.get("display_name"):
+                continue
+            out.append(tw_watchlist_source(sym, e["display_name"]))
+        else:
+            out.append({"name": f"Yahoo:{sym}", "url": yahoo_finance_ticker_rss(sym)})
+    return out
 
 
 def merge_sources(static_sources: list[dict], dynamic_sources: list[dict]) -> list[dict]:
@@ -165,6 +195,61 @@ def safe_fetch(source: dict) -> list[dict]:
     except Exception as e:
         log(f"[ingest] {source['name']} FAILED: {e}")
         return []
+
+
+def rescore_unscored() -> tuple[int, int]:
+    """Score recently stored articles that have no sentiment yet.
+    Returns (attempted, scored)."""
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, title, summary FROM articles
+             WHERE sentiment_score IS NULL
+               AND fetched_at > NOW() - %s::interval
+             ORDER BY fetched_at DESC
+             LIMIT %s
+            """,
+            (f"{RESCORE_WINDOW_H} hours", RESCORE_LIMIT),
+        )
+        rows = cur.fetchall()
+    if not rows:
+        return 0, 0
+
+    size = _sentiment.BATCH_SIZE
+    batches = [rows[i:i + size] for i in range(0, len(rows), size)]
+    scored: dict[int, dict] = {}
+    with ThreadPoolExecutor(max_workers=MAX_SENTIMENT_WORKERS) as ex:
+        futures = {ex.submit(_sentiment.score_articles_batch, b): b for b in batches}
+        try:
+            for future in concurrent.futures.as_completed(futures, timeout=RESCORE_BUDGET_S):
+                batch = futures[future]
+                try:
+                    results = future.result()
+                except Exception as e:
+                    log(f"[rescore] worker exception: {e}")
+                    continue
+                for row, result in zip(batch, results):
+                    if result is not None:
+                        scored[row["id"]] = result
+        except concurrent.futures.TimeoutError:
+            log("[rescore] budget exceeded — the rest waits for the next run")
+            for f in futures:
+                f.cancel()
+
+    if scored:
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.executemany(
+                """
+                UPDATE articles
+                   SET sentiment_score = %s, sentiment_confidence = %s,
+                       sentiment_rationale = %s, sentiment_model = %s,
+                       sentiment_scored_at = %s
+                 WHERE id = %s AND sentiment_score IS NULL
+                """,
+                [(r["score"], r["confidence"], r["rationale"], r["model"],
+                  r["scored_at"], aid) for aid, r in scored.items()],
+            )
+    return len(rows), len(scored)
 
 
 def main() -> None:
@@ -355,6 +440,17 @@ def main() -> None:
             except Exception as e:
                 errors += 1
                 log(f"[ingest] upsert failed for {art.get('url', '?')[:80]}: {e}")
+
+    # ----- Phase 5: second chance for recently stored, unscored articles -----
+    # Skipped when the main sentiment phase already ran out of budget.
+    if sentiment_on and sentiment_skipped == 0:
+        try:
+            attempted, rescored = rescore_unscored()
+            if attempted:
+                log(f"[ingest] rescore — {rescored}/{attempted} previously unscored "
+                    f"articles now scored")
+        except Exception as e:
+            log(f"[ingest] rescore failed (non-fatal): {e}")
 
     elapsed = (datetime.now(timezone.utc) - started).total_seconds()
     log(f"[ingest] done in {elapsed:.1f}s — "

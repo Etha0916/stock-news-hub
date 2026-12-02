@@ -1,0 +1,31 @@
+name: Monthly revenue (TW)
+
+# Daily fetch of TWSE monthly revenue (月營收) into Supabase.
+# The dataset refreshes about once a month (around the 15th), but a daily
+# idempotent upsert is cheap (one HTTP request) and catches restatements.
+# Kept separate from build.yml so a TWSE outage can't break news ingest.
+on:
+  schedule:
+    - cron: "0 3 * * *"   # 03:00 UTC = 11:00 Taiwan
+  workflow_dispatch:       # manual run from the Actions tab
+
+jobs:
+  revenue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Fetch TWSE monthly revenue
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          PYTHONUNBUFFERED: "1"
+        run: python -u revenue.py

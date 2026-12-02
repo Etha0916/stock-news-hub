@@ -9,6 +9,9 @@ Routes:
     GET /                — serves docs/index.html (the SPA)
     GET /api/themes      — taxonomy (groups + themes from config.py)
     GET /api/articles    — articles from DB, optionally filtered + paginated
+    GET /api/quote/{t}   — US: Finnhub. Taiwan code: FinMind end-of-day bar
+    GET /api/candles/{t} — daily candles (US: Twelve Data/Yahoo; TW: FinMind/Yahoo)
+    GET /api/research/{t}— sentiment (EN/ZH) + TW monthly revenue + divergence
     GET /api/health      — DB stats
 """
 from __future__ import annotations
@@ -16,6 +19,7 @@ from __future__ import annotations
 import os
 import sys
 import json
+import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone, time as dtime
@@ -41,7 +45,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request as StarletteRequest
 
-from config import THEMES, THEME_GROUPS, yahoo_finance_ticker_rss  # noqa: E402
+from config import (  # noqa: E402
+    THEMES,
+    THEME_GROUPS,
+    TW_COMPANIES,
+    yahoo_finance_ticker_rss,
+    tw_watchlist_source,
+)
 from db import (  # noqa: E402
     query_articles,
     stats,
@@ -50,6 +60,15 @@ from db import (  # noqa: E402
     get_conn,
 )
 from rate_limit import rate_limit  # noqa: E402
+from research import (  # noqa: E402
+    normalize_symbol,
+    is_tw_code,
+    build_research,
+    fetch_sentiment_rows,
+    fetch_revenue_rows,
+    lookup_company_names,
+)
+import tw_data  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +166,30 @@ def candle_cache_seconds(resolution: str) -> int:
         return 60 if state == "open" else 600
     # daily / weekly / monthly
     return 300 if state == "open" else 21600  # 6h after close
+
+
+_TPE = ZoneInfo("Asia/Taipei")
+
+
+def tw_market_state(now_utc: datetime | None = None) -> str:
+    """'open' 09:00-13:30 Taipei, 'post' 13:30-18:00 (end-of-day data is
+    published in this window), otherwise 'closed'. Holidays count as weekdays,
+    which only means a shorter cache."""
+    now = (now_utc or datetime.now(tz=timezone.utc)).astimezone(_TPE)
+    if now.weekday() >= 5:
+        return "closed"
+    t = now.time()
+    if dtime(9, 0) <= t < dtime(13, 30):  return "open"
+    if dtime(13, 30) <= t < dtime(18, 0): return "post"
+    return "closed"
+
+
+def tw_cache_seconds(daily_candles: bool = False) -> int:
+    """Taiwan prices here are daily bars, so they only change after the close."""
+    state = tw_market_state()
+    if state == "open":  return 300
+    if state == "post":  return 600
+    return 21600 if daily_candles else 3600
 
 DOCS_DIR = os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "docs"
@@ -272,7 +315,23 @@ def _finnhub_get(path: str, params: dict) -> dict:
     dependencies=[Depends(rate_limit("quote", limit=30, window_s=60))],
 )
 def get_quote(ticker: str):
-    """Real-time quote for a US-listed stock."""
+    """US: real-time Finnhub quote. Taiwan code: latest end-of-day bar."""
+    norm = normalize_symbol(ticker)
+    if norm and is_tw_code(norm):
+        quote, errors = _tw_quote(norm)
+        if not quote:
+            return JSONResponse(
+                status_code=502,
+                content={"error": "all_providers_failed", "ticker": norm, "tried": errors},
+            )
+        s_max = tw_cache_seconds()
+        return JSONResponse(
+            content=quote,
+            headers={
+                "Cache-Control": f"public, s-maxage={s_max}, stale-while-revalidate={s_max * 4}",
+            },
+        )
+
     sym = ticker.upper()
     try:
         data = _finnhub_get("/quote", {"symbol": sym})
@@ -430,6 +489,84 @@ def _candles_with_fallback(symbol: str, days: int) -> tuple[list, str, list[str]
     return [], "none", errors
 
 
+# ---------------------------------------------------------------------------
+# Taiwan stocks. FinMind first (free, covers TWSE + TPEx + ETFs, works from
+# cloud IPs), Yahoo second: '.TW' is TWSE-listed, '.TWO' is TPEx-listed.
+# Twelve Data's free tier doesn't cover Taiwan, so it's skipped.
+# ---------------------------------------------------------------------------
+def _tw_candles(code: str, days: int) -> tuple[list, str, list[str]]:
+    errors: list[str] = []
+    try:
+        rows = tw_data.finmind_get("TaiwanStockPrice", code, tw_data.days_ago(days), timeout=10)
+        data = tw_data.parse_price_rows(rows)
+        if data:
+            return data, "finmind", errors
+        errors.append("finmind: empty")
+    except Exception as e:
+        errors.append(f"finmind: {type(e).__name__}: {e}")
+    for suffix in (".TW", ".TWO"):
+        try:
+            data = _yahoo_candles(code + suffix, days)
+            if data:
+                return data, "yahoo", errors
+            errors.append(f"yahoo{suffix}: empty")
+        except Exception as e:
+            errors.append(f"yahoo{suffix}: {type(e).__name__}: {e}")
+    return [], "none", errors
+
+
+def _tw_quote(code: str) -> tuple[dict | None, list[str]]:
+    errors: list[str] = []
+    try:
+        # 14 calendar days spans the longest market holiday (Lunar New Year)
+        rows = tw_data.finmind_get("TaiwanStockPrice", code, tw_data.days_ago(14), timeout=8)
+        quote = tw_data.quote_from_price_rows(code, rows)
+        if quote:
+            return quote, errors
+        errors.append("finmind: empty")
+    except Exception as e:
+        errors.append(f"finmind: {type(e).__name__}: {e}")
+    for suffix in (".TW", ".TWO"):
+        try:
+            quote = tw_data.quote_from_candles(code, _yahoo_candles(code + suffix, 5))
+            if quote:
+                return quote, errors
+            errors.append(f"yahoo{suffix}: empty")
+        except Exception as e:
+            errors.append(f"yahoo{suffix}: {type(e).__name__}: {e}")
+    return None, errors
+
+
+# code -> (monotonic time, info or None). Per warm instance; names rarely change.
+_TW_INFO_CACHE: dict[str, tuple[float, dict | None]] = {}
+_TW_INFO_TTL_S = 86400
+
+
+def tw_stock_info(code: str) -> dict | None:
+    """{'code', 'name', ...} for a Taiwan code, or None if it doesn't exist.
+    Our own monthly_revenue table first (no network), then FinMind, which
+    also knows TPEx-listed stocks and ETFs. Lookup failures aren't cached."""
+    hit = _TW_INFO_CACHE.get(code)
+    if hit and time.monotonic() - hit[0] < _TW_INFO_TTL_S:
+        return hit[1]
+    info = None
+    try:
+        with get_conn() as conn:
+            names = lookup_company_names(conn, [code])
+        if code in names:
+            info = {"code": code, "name": names[code]}
+    except Exception as e:
+        print(f"[tw_info] db lookup failed for {code}: {e}")
+    if info is None:
+        try:
+            info = tw_data.stock_info(code)
+        except Exception as e:
+            print(f"[tw_info] finmind lookup failed for {code}: {e}")
+            return None
+    _TW_INFO_CACHE[code] = (time.monotonic(), info)
+    return info
+
+
 @app.get(
     "/api/candles/{ticker}",
     dependencies=[Depends(rate_limit("candles", limit=30, window_s=60))],
@@ -439,7 +576,24 @@ def get_candles(
     resolution: str = Query(default="D", pattern="^(1|5|15|30|60|D|W|M)$"),
     days: int = Query(default=90, ge=1, le=365 * 2),
 ):
-    """OHLCV daily candles. Falls back through provider chain on failure."""
+    """OHLCV daily candles. Falls back through provider chain on failure.
+    Taiwan codes are daily-only; `resolution` is ignored for them."""
+    norm = normalize_symbol(ticker)
+    if norm and is_tw_code(norm):
+        candles, source, errors = _tw_candles(norm, days)
+        if not candles:
+            return JSONResponse(
+                status_code=502,
+                content={"error": "all_providers_failed", "ticker": norm, "tried": errors},
+            )
+        s_max = tw_cache_seconds(daily_candles=True)
+        return JSONResponse(
+            content={"ticker": norm, "resolution": "D", "candles": candles, "source": source},
+            headers={
+                "Cache-Control": f"public, s-maxage={s_max}, stale-while-revalidate={s_max * 6}",
+            },
+        )
+
     sym = ticker.upper()
     candles, source, errors = _candles_with_fallback(sym, days)
 
@@ -515,17 +669,25 @@ def list_watchlist():
 )
 def register_watchlist(payload: dict = Body(...)):
     """
-    Register a US-listed ticker into the global watchlist registry.
+    Register a ticker into the global watchlist registry: a US symbol or a
+    Taiwan stock code (4-6 digits, '.TW' optional).
     On success, also triggers an inline RSS+classify pass for that ticker
     so the user sees news immediately rather than waiting for the next cron.
+    (Inline articles are stored unscored; the next ingest run scores them.)
 
-    Body: { "symbol": "BABA" }
+    Body: { "symbol": "BABA" }  or  { "symbol": "1101" }
     """
     raw = (payload.get("symbol") or "").strip().upper()
+    norm = normalize_symbol(raw)
+    if norm and is_tw_code(norm):
+        return _register_tw(norm)
     if not _TICKER_RE.match(raw):
         return JSONResponse(
             status_code=400,
-            content={"error": "invalid_symbol", "detail": "1-6 letter US symbol"},
+            content={
+                "error": "invalid_symbol",
+                "detail": "US symbol (1-6 letters) or Taiwan stock code (4-6 digits)",
+            },
         )
 
     # Validate via Finnhub /quote — non-existent tickers return c=0
@@ -554,42 +716,135 @@ def register_watchlist(payload: dict = Body(...)):
         )
 
     # Inline-fetch the Yahoo per-ticker RSS so the user immediately sees news.
-    # Lazy import to avoid pulling ingest deps at module load.
-    fresh_count = 0
-    try:
-        from ingest import fetch_one, safe_fetch  # noqa
-        from db import upsert_article  # noqa
-        from dedupe import simhash, to_signed_bigint, make_minhash, serialize_minhash  # noqa
-
-        source = {
-            "name": f"Yahoo:{raw}",
-            "url": yahoo_finance_ticker_rss(raw),
-        }
-        articles = safe_fetch(source)
-        with get_conn() as conn:
-            for art in articles:
-                text = art["title"] + " " + art.get("summary", "")
-                sh_unsigned = simhash(text)
-                art["simhash"] = to_signed_bigint(sh_unsigned)
-                art["minhash_bytes"] = serialize_minhash(make_minhash(text))
-                try:
-                    nid = upsert_article(conn, art)
-                    if nid is not None:
-                        fresh_count += 1
-                except Exception:
-                    pass  # ignore individual failures here
-    except Exception as e:
-        # Inline fetch failed — not fatal, the next cron will pick up
-        print(f"[watchlist/register] inline fetch failed for {raw}: {e}")
+    fresh_count = _inline_fetch(
+        {"name": f"Yahoo:{raw}", "url": yahoo_finance_ticker_rss(raw)}, raw
+    )
 
     return JSONResponse(
         content={
             "ok":              True,
             "symbol":          raw,
+            "market":          "us",
+            "display_name":    None,
             "newly_registered": newly_added,
             "fresh_articles":  fresh_count,
             "current_price":   quote.get("c"),
         },
+    )
+
+
+def _register_tw(code: str):
+    """Taiwan code: validate + name via tw_stock_info, store the name (ingest
+    needs it for the news query), then fetch news inline."""
+    info = tw_stock_info(code)
+    if not info:
+        return JSONResponse(
+            status_code=404,
+            content={"error": "ticker_not_found", "symbol": code},
+        )
+    name = info["name"]
+    try:
+        with get_conn() as conn:
+            newly_added = register_watchlist_ticker(conn, code, display_name=name)
+    except Exception as e:
+        return JSONResponse(
+            status_code=500,
+            content={"error": "db_register_failed", "detail": str(e)},
+        )
+
+    # The 15 tracked leaders (TW_COMPANIES) already have static feeds.
+    fresh_count = 0
+    if code not in TW_COMPANIES:
+        fresh_count = _inline_fetch(tw_watchlist_source(code, name), code)
+
+    return JSONResponse(
+        content={
+            "ok":              True,
+            "symbol":          code,
+            "market":          "tw",
+            "display_name":    name,
+            "newly_registered": newly_added,
+            "fresh_articles":  fresh_count,
+            "current_price":   None,
+        },
+    )
+
+
+def _inline_fetch(source: dict, symbol: str) -> int:
+    """Fetch one RSS source and store its articles now. Returns how many were
+    new. Failure isn't fatal: the next cron run picks the source up anyway.
+    Lazy imports keep ingest deps out of the cold-start path."""
+    fresh_count = 0
+    try:
+        from ingest import safe_fetch  # noqa
+        from db import upsert_article  # noqa
+        from dedupe import simhash, to_signed_bigint, make_minhash, serialize_minhash  # noqa
+
+        articles = safe_fetch(source)
+        with get_conn() as conn:
+            for art in articles:
+                text = art["title"] + " " + art.get("summary", "")
+                art["simhash"] = to_signed_bigint(simhash(text))
+                art["minhash_bytes"] = serialize_minhash(make_minhash(text))
+                try:
+                    if upsert_article(conn, art) is not None:
+                        fresh_count += 1
+                except Exception:
+                    pass  # ignore individual failures here
+    except Exception as e:
+        print(f"[watchlist/register] inline fetch failed for {symbol}: {e}")
+    return fresh_count
+
+
+# ---------------------------------------------------------------------------
+# /api/research — one-stop research bundle for the ticker page
+#   sentiment (overall / English / Chinese) over the window, latest scored
+#   headlines with rationale, and for Taiwan codes: monthly revenue history,
+#   momentum and the sentiment-vs-revenue divergence label.
+# ---------------------------------------------------------------------------
+@app.get(
+    "/api/research/{ticker}",
+    dependencies=[Depends(rate_limit("research", limit=30, window_s=60))],
+)
+def get_research(
+    ticker: str,
+    hours: int = Query(default=168, ge=24, le=720),
+):
+    sym = normalize_symbol(ticker)
+    if not sym:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": "invalid_symbol",
+                "detail": "US symbol (1-6 letters) or Taiwan stock code (4-6 digits)",
+            },
+        )
+    tw = is_tw_code(sym)
+    label = sym if tw else sym.lower()   # article labels: '2330', 'nvda', 'baba'
+
+    try:
+        with get_conn() as conn:
+            sentiment_rows = fetch_sentiment_rows(conn, label, hours)
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": "db_failed", "detail": str(e)})
+
+    revenue_rows: list[dict] = []
+    if tw:
+        try:
+            with get_conn() as conn:   # own connection: a missing table can't break sentiment
+                revenue_rows = fetch_revenue_rows(conn, sym, months=24)
+        except Exception as e:
+            print(f"[research] revenue lookup failed for {sym}: {e}")
+
+    payload = build_research(sym, sentiment_rows, revenue_rows, hours, headlines=8)
+    if tw and not payload["company_name"]:
+        # ETFs and TPEx stocks have no rows in monthly_revenue
+        info = tw_stock_info(sym)
+        payload["company_name"] = info["name"] if info else None
+
+    return JSONResponse(
+        content=payload,
+        headers={"Cache-Control": "public, s-maxage=300, stale-while-revalidate=900"},
     )
 
 
