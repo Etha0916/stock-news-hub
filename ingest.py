@@ -12,12 +12,17 @@ Pipeline:
        c. Compute MinHash → reject if LSH+Jaccard ≥ 0.6 to anything in pool
        d. Insert; add new signatures to both pools so within-run dups also catch
     6. Second-chance sentiment for recently stored articles that have none
+
+A run handles at most MAX_NEW_PER_RUN new articles (newest first) and every
+insert is committed on its own, so a run always fits in the job's time limit
+and a crash or timeout never throws away work that was already paid for.
 """
 from __future__ import annotations
 
 import os
 import re
 import sys
+import socket
 import hashlib
 import concurrent.futures
 from datetime import datetime, timezone
@@ -62,14 +67,27 @@ MAX_SENTIMENT_WORKERS = 4
 # buffer for dedupe + insert phases after sentiment finishes.
 SENTIMENT_BUDGET_S = 600
 
+# Most new articles one run will score and insert, newest first; the rest wait
+# for the next run. Normal runs see 100-300. The cap matters after an outage
+# or when many sources are added at once: every feed item is new, and scoring
+# plus inserting thousands of articles would run into the job's 15-minute
+# limit. 800 articles = 160 scoring calls, about 4 minutes at 45 calls/min.
+MAX_NEW_PER_RUN = 800
+
+# feedparser fetches with no timeout of its own, so one stalled feed would
+# hang the whole run until the job is killed.
+FEED_TIMEOUT_S = 20
+
 # Second-chance scoring for articles stored without sentiment: the API's
-# inline watchlist fetch (Vercel has no Anthropic key) and transient scoring
+# inline watchlist fetch (it stores articles unscored) and transient scoring
 # failures. Bounded per run and by age so a stubborn article can't become a
 # cost leak: at most RESCORE_LIMIT articles per run, only ones stored in the
-# last RESCORE_WINDOW_H hours.
+# last RESCORE_WINDOW_H hours. Skipped when the run is already past
+# RESCORE_LATEST_START_S, to stay clear of the job's time limit.
 RESCORE_LIMIT = 25
 RESCORE_WINDOW_H = 24
 RESCORE_BUDGET_S = 90
+RESCORE_LATEST_START_S = 600
 
 
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -255,6 +273,7 @@ def rescore_unscored() -> tuple[int, int]:
 def main() -> None:
     started = datetime.now(timezone.utc)
     log(f"[ingest] starting at {started.isoformat()}")
+    socket.setdefaulttimeout(FEED_TIMEOUT_S)   # for feedparser's urllib fetches
 
     # ----- Phase 1: verify DB connection -----
     log("[ingest] testing DB connection...")
@@ -346,9 +365,15 @@ def main() -> None:
             f"{len(all_articles)} truly new to dedupe")
 
     # ----- Phase 4a: dedupe (sequential, in-memory, fast) -----
-    sh_dup = mh_dup = 0
+    # Newest first, so the per-run cap keeps the freshest articles and leaves
+    # older ones for the next run.
+    all_articles.sort(key=lambda a: a["published"], reverse=True)
+    sh_dup = mh_dup = deferred = 0
     candidates: list[dict] = []  # articles that survived dedupe, ready for sentiment + insert
-    for art in all_articles:
+    for i, art in enumerate(all_articles):
+        if len(candidates) >= MAX_NEW_PER_RUN:
+            deferred = len(all_articles) - i
+            break
         text = art["title"] + " " + art.get("summary", "")
         sh_unsigned = simhash(text)
         if find_near_duplicate(sh_unsigned, sh_pool, SIMHASH_THRESHOLD) is not None:
@@ -369,6 +394,9 @@ def main() -> None:
 
     log(f"[ingest] dedupe — sh_dup:{sh_dup} mh_dup:{mh_dup} "
         f"candidates:{len(candidates)} (out of {len(all_articles)} fetched)")
+    if deferred:
+        log(f"[ingest] per-run cap of {MAX_NEW_PER_RUN} reached — {deferred} older "
+            f"new articles left for the next run")
 
     # ----- Phase 4b: parallel sentiment scoring (batched) -----
     # Chunk candidates into batches of BATCH_SIZE (5), then submit each batch
@@ -424,9 +452,15 @@ def main() -> None:
                         f.cancel()
 
     # ----- Phase 4c: sequential insert -----
+    # Autocommit: each insert is durable on its own. In one big transaction a
+    # timeout near the end lost every insert (and the scoring already paid
+    # for), and one failed statement aborted all the inserts after it.
+    # Oldest first, so live clients (which put each arrival on top) end up
+    # with the newest article on top.
     inserted = url_dup = errors = 0
     with get_conn() as conn:
-        for art in candidates:
+        conn.autocommit = True
+        for art in reversed(candidates):
             try:
                 new_id = upsert_article(conn, art)
                 if new_id is not None:
@@ -442,8 +476,10 @@ def main() -> None:
                 log(f"[ingest] upsert failed for {art.get('url', '?')[:80]}: {e}")
 
     # ----- Phase 5: second chance for recently stored, unscored articles -----
-    # Skipped when the main sentiment phase already ran out of budget.
-    if sentiment_on and sentiment_skipped == 0:
+    # Skipped when the main sentiment phase already ran out of budget, or the
+    # run has been going long enough that this could hit the job's time limit.
+    so_far = (datetime.now(timezone.utc) - started).total_seconds()
+    if sentiment_on and sentiment_skipped == 0 and so_far < RESCORE_LATEST_START_S:
         try:
             attempted, rescored = rescore_unscored()
             if attempted:
@@ -455,7 +491,8 @@ def main() -> None:
     elapsed = (datetime.now(timezone.utc) - started).total_seconds()
     log(f"[ingest] done in {elapsed:.1f}s — "
         f"{inserted} new, {url_skip} url_pre_skip, {url_dup} url_dup_at_insert, "
-        f"{sh_dup} simhash_dups, {mh_dup} minhash_dups, {errors} errors")
+        f"{sh_dup} simhash_dups, {mh_dup} minhash_dups, {deferred} deferred, "
+        f"{errors} errors")
     if sentiment_on:
         log(f"[ingest] sentiment — {sentiment_scored} scored, "
             f"{sentiment_failed} failed, {sentiment_skipped} skipped (budget)")

@@ -12,6 +12,7 @@ const props = defineProps<{
 const ui = useUiStore();
 
 const isUp = computed(() => (props.quote?.change ?? 0) >= 0);
+const isFlat = computed(() => (props.quote?.change ?? 0) === 0);
 
 // Taiwan quotes use the local convention: red = up, green = down.
 const isTw = computed(() => props.quote?.currency === "TWD");
@@ -57,9 +58,9 @@ const tsLocal = computed(() => {
         <span
           v-if="quote.change != null"
           class="text-base font-medium"
-          :class="isUp ? upClass : downClass"
+          :class="isFlat ? 'text-ink-mid' : isUp ? upClass : downClass"
         >
-          {{ isUp ? "▲" : "▼" }} {{ fmt(Math.abs(quote.change)) }}
+          {{ isFlat ? "—" : isUp ? "▲" : "▼" }} {{ fmt(Math.abs(quote.change)) }}
           ({{ fmt(quote.change_pct) }}%)
         </span>
         <span class="text-xs text-ink-faint ml-auto">

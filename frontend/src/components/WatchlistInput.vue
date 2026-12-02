@@ -23,11 +23,11 @@ async function submit() {
     message.value = {
       kind: "ok",
       text: ui.lang === "zh"
-        ? `已新增 ${label}(抓到 ${res.fresh_articles ?? 0} 篇新聞，情緒分數下一輪更新補上，約 10-20 分鐘)`
-        : `Added ${label} (${res.fresh_articles ?? 0} articles; sentiment scores arrive with the next update, ~10-20 min)`,
+        ? `已新增 ${label}(抓到 ${res.fresh_articles ?? 0} 篇新聞，情緒分數會在下一輪新聞更新時補上，通常幾小時內)`
+        : `Added ${label} (${res.fresh_articles ?? 0} articles; sentiment scores arrive with the next news update, usually within a few hours)`,
     };
     input.value = "";
-    setTimeout(() => { message.value = null; open.value = false; }, 3000);
+    setTimeout(() => { message.value = null; open.value = false; }, 5000);
   } else {
     const errMap: Record<string, string> = {
       invalid_symbol: ui.lang === "zh"

@@ -209,16 +209,23 @@ def stats() -> dict:
               MIN(published_at)                AS oldest,
               COUNT(*) FILTER (
                 WHERE published_at > NOW() - INTERVAL '24 hours'
-              )                                AS last_24h
+              )                                AS last_24h,
+              -- when ingest last stored an article (not when it was published)
+              MAX(fetched_at)                  AS last_ingest,
+              (EXTRACT(EPOCH FROM NOW() - MAX(fetched_at)) / 3600)::float8
+                                               AS hours_since_ingest
             FROM articles
             """
         )
         row = cur.fetchone()
+        hours = row["hours_since_ingest"]
         return {
             "total":   row["total"],
             "newest":  row["newest"].isoformat() if row["newest"] else None,
             "oldest":  row["oldest"].isoformat() if row["oldest"] else None,
             "last_24h": row["last_24h"],
+            "last_ingest": row["last_ingest"].isoformat() if row["last_ingest"] else None,
+            "hours_since_ingest": round(hours, 1) if hours is not None else None,
         }
 
 

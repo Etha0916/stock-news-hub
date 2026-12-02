@@ -68,7 +68,9 @@ function priceSection(q: Quote | undefined, candles: Candle[], days: number, lan
   const zh = lang === "zh";
   const out = [zh ? "## 股價" : "## Price"];
   if (q) {
-    const arrow = q.change == null ? "" : `${q.change >= 0 ? "▲" : "▼"}${fix2(Math.abs(q.change))}`;
+    const arrow = q.change == null ? ""
+      : q.change === 0 ? (zh ? "持平" : "unchanged")
+      : `${q.change > 0 ? "▲" : "▼"}${fix2(Math.abs(q.change))}`;
     const when = q.as_of ?? (q.ts ? q.ts.slice(0, 10) : "");
     const kind = q.session === "eod" ? (zh ? "收盤" : "Close") : (zh ? "價格" : "Price");
     out.push(zh

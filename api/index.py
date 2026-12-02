@@ -626,13 +626,28 @@ def get_candles(
 # ---------------------------------------------------------------------------
 # /api/health — operational sanity check
 # ---------------------------------------------------------------------------
+# No article stored for this long = the ingest job has stopped. Ingest runs
+# several times a day and every run stores something, so 12 hours of silence
+# is not normal.
+INGEST_STALE_AFTER_H = 12
+
+
 @app.get("/api/health")
 def health():
+    """DB stats plus ingest freshness.
+
+    `ingest_stale` is the field to monitor: point an uptime checker's keyword
+    test at `"ingest_stale":false`. (GitHub turns off cron workflows in public
+    repos after 60 days without commits; in 2026 that stopped news ingest for
+    ten weeks before anyone noticed.)"""
     try:
+        db_stats = stats()
+        hours = db_stats.get("hours_since_ingest")
         return {
             "ok": True,
             "ts": datetime.now(timezone.utc).isoformat(),
-            "db": stats(),
+            "ingest_stale": hours is None or hours > INGEST_STALE_AFTER_H,
+            "db": db_stats,
         }
     except Exception as e:
         return JSONResponse(
@@ -776,11 +791,19 @@ def _inline_fetch(source: dict, symbol: str) -> int:
     Lazy imports keep ingest deps out of the cold-start path."""
     fresh_count = 0
     try:
+        import socket  # noqa
         from ingest import safe_fetch  # noqa
         from db import upsert_article  # noqa
         from dedupe import simhash, to_signed_bigint, make_minhash, serialize_minhash  # noqa
 
-        articles = safe_fetch(source)
+        # feedparser has no timeout of its own; without one a stalled feed
+        # would hold this request until the platform kills it.
+        prev_timeout = socket.getdefaulttimeout()
+        socket.setdefaulttimeout(6)
+        try:
+            articles = safe_fetch(source)
+        finally:
+            socket.setdefaulttimeout(prev_timeout)
         with get_conn() as conn:
             for art in articles:
                 text = art["title"] + " " + art.get("summary", "")
