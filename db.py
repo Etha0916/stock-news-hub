@@ -43,7 +43,15 @@ def get_conn():
             "GitHub Actions runners are IPv4-only — Direct connections will hang. "
             "Use the Transaction Pooler URL (port 6543, host pooler.supabase.com)."
         )
-    conn = psycopg.connect(url, row_factory=dict_row, connect_timeout=10)
+    # prepare_threshold=None turns off server-side prepared statements.
+    # The Supabase transaction pooler hands one server session to many
+    # clients, so a statement one client prepared ("_pg3_0") is still there
+    # when the next client prepares its own, and Postgres answers
+    # 'prepared statement "_pg3_0" already exists'. psycopg prepares on every
+    # executemany() and after 5 repeats of a query, which is what the revenue
+    # backfill (one connection per company) and the ingest insert loop do.
+    conn = psycopg.connect(url, row_factory=dict_row, connect_timeout=10,
+                           prepare_threshold=None)
     try:
         yield conn
         conn.commit()
